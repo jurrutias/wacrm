@@ -1,47 +1,39 @@
-import crypto from 'node:crypto'
-
 /**
- * Verify the HMAC-SHA256 signature Meta attaches to webhook POSTs.
+ * Verify Evolution API webhook authenticity.
  *
- * Meta signs the raw request body with your App Secret and sends the
- * result in the `x-hub-signature-256: sha256=<hex>` header. Without
- * verification, anyone who knows our webhook URL can POST fabricated
- * status updates and drift broadcast counts arbitrarily.
+ * Evolution API sends the `apikey` field inside the JSON body of every
+ * webhook POST. We compare it against the `EVOLUTION_WEBHOOK_SECRET`
+ * environment variable.
  *
- * Reference:
- *   https://developers.facebook.com/docs/graph-api/webhooks/getting-started#verify-payloads
- *
- * Contract:
- *   `META_APP_SECRET` is **required**. If it's missing we fail closed —
- *   every request is rejected until the operator configures the
- *   secret. A previous version fell open with a warning log, which is
- *   unsafe for a public template: anyone who forgets the env var would
- *   be running a fully spoofable webhook.
+ * If `EVOLUTION_WEBHOOK_SECRET` is not set, all requests are allowed
+ * through with a warning (useful in dev/test environments where the
+ * instance API key is not yet known). For production, always set the
+ * variable.
  */
-export function verifyMetaWebhookSignature(
-  rawBody: string,
-  signatureHeader: string | null,
-): boolean {
-  const secret = process.env.META_APP_SECRET
+export function verifyEvolutionWebhook(rawBody: string): boolean {
+  const secret = process.env.EVOLUTION_WEBHOOK_SECRET
   if (!secret) {
-    console.error(
-      '[webhook] META_APP_SECRET is not set — rejecting request. ' +
-        'Configure the env var (Meta → App Settings → Basic → App Secret) ' +
-        'to enable signature verification.',
+    console.warn(
+      '[webhook] EVOLUTION_WEBHOOK_SECRET is not set — allowing all requests. ' +
+        'Set this to the Evolution API key to enable webhook authentication.',
     )
+    return true
+  }
+
+  let parsed: { apikey?: unknown }
+  try {
+    parsed = JSON.parse(rawBody) as { apikey?: unknown }
+  } catch {
     return false
   }
 
-  if (!signatureHeader) return false
-  if (!signatureHeader.startsWith('sha256=')) return false
+  return parsed.apikey === secret
+}
 
-  const expected =
-    'sha256=' +
-    crypto.createHmac('sha256', secret).update(rawBody).digest('hex')
-
-  const a = Buffer.from(signatureHeader)
-  const b = Buffer.from(expected)
-  // Bail if lengths differ — timingSafeEqual throws otherwise.
-  if (a.length !== b.length) return false
-  return crypto.timingSafeEqual(a, b)
+/**
+ * @deprecated Use verifyEvolutionWebhook instead.
+ * Kept as an alias for backwards compatibility.
+ */
+export function verifyMetaWebhookSignature(rawBody: string, _signatureHeader: string | null): boolean {
+  return verifyEvolutionWebhook(rawBody)
 }
