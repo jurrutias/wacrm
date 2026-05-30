@@ -1,32 +1,16 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { decrypt } from '@/lib/whatsapp/encryption'
-import {
-  getSubscribedApps,
-  verifyPhoneNumber,
-} from '@/lib/whatsapp/meta-api'
+import { getInstanceState } from '@/lib/whatsapp/evolution-api'
 
 /**
  * GET /api/whatsapp/config/verify-registration
  *
- * Diagnostic endpoint — confirms the user's saved phone number is
- * actually reachable on Meta's side. Solves the failure mode that
- * surfaced the multi-number bug originally: "UI says Connected but
- * Meta isn't delivering events."
+ * Connection state check for Evolution API. Confirms the saved instance
+ * is reachable and connected via WhatsApp Web (QR code session is open).
  *
- * Three checks run independently so the UI can show which step
- * passes and which fails:
- *
- *   1. phone_info  — GET /{phone_number_id} succeeds
- *   2. waba_subscription — our app appears in
- *                    GET /{waba_id}/subscribed_apps
- *   3. registered_at — local timestamp set by POST /config when
- *                    /register last succeeded; NULL means the
- *                    number was saved but never actually subscribed
- *
- * Returns 200 in every case so the UI can render diagnostic detail
- * rather than a generic error toast. The combined `live` flag is
- * what the UI badges on.
+ * Returns 200 in every case so the UI can render diagnostic detail.
+ * The `live` flag indicates whether the instance is actively connected.
  */
 export async function GET() {
   const supabase = await createClient()
@@ -40,7 +24,7 @@ export async function GET() {
 
   const { data: config } = await supabase
     .from('whatsapp_config')
-    .select('*')
+    .select('instance_name, api_url, access_token')
     .eq('user_id', user.id)
     .maybeSingle()
 
@@ -52,9 +36,9 @@ export async function GET() {
     })
   }
 
-  let accessToken: string
+  let apiKey: string
   try {
-    accessToken = decrypt(config.access_token)
+    apiKey = decrypt(config.access_token)
   } catch {
     return NextResponse.json({
       live: false,
@@ -63,77 +47,40 @@ export async function GET() {
         token_decryptable: false,
       },
       message:
-        'Stored access token can\'t be decrypted — likely ENCRYPTION_KEY changed. Re-enter the token to repair.',
+        "Stored API key can't be decrypted — likely ENCRYPTION_KEY changed. Re-enter the API key to repair.",
     })
   }
 
   const checks: {
     config_exists: boolean
     token_decryptable: boolean
-    phone_metadata_ok: boolean
-    waba_subscribed_to_app: boolean | null
-    locally_marked_registered: boolean
+    instance_connected: boolean
   } = {
     config_exists: true,
     token_decryptable: true,
-    phone_metadata_ok: false,
-    waba_subscribed_to_app: null,
-    locally_marked_registered: config.registered_at != null,
+    instance_connected: false,
   }
   const errors: string[] = []
 
-  // 1. Phone metadata
   try {
-    await verifyPhoneNumber({
-      phoneNumberId: config.phone_number_id,
-      accessToken,
+    const info = await getInstanceState({
+      apiUrl: config.api_url,
+      apiKey,
+      instanceName: config.instance_name,
     })
-    checks.phone_metadata_ok = true
-  } catch (err) {
-    errors.push(
-      `Phone metadata check failed: ${err instanceof Error ? err.message : String(err)}`,
-    )
-  }
-
-  // 2. WABA subscription — only meaningful if we have a waba_id
-  if (config.waba_id) {
-    try {
-      const subs = await getSubscribedApps({
-        wabaId: config.waba_id,
-        accessToken,
-      })
-      // Meta returns the apps subscribed to this WABA. If the list
-      // is non-empty, OUR app is in there (the access_token we used
-      // belongs to our app — Meta wouldn't return data for an app
-      // the token can't see). Treat any entry as success.
-      checks.waba_subscribed_to_app = subs.length > 0
-      if (!checks.waba_subscribed_to_app) {
-        errors.push(
-          'WABA has no subscribed apps. Re-save the configuration to subscribe.',
-        )
-      }
-    } catch (err) {
+    checks.instance_connected = info.state === 'open'
+    if (!checks.instance_connected) {
       errors.push(
-        `WABA subscription check failed: ${err instanceof Error ? err.message : String(err)}`,
+        `Instance state is "${info.state}". Connect via QR code in the Evolution API dashboard.`,
       )
     }
-  } else {
+  } catch (err) {
     errors.push(
-      'No WABA ID on file — webhooks can\'t be wired without it. Add it in the form and re-save.',
+      `Instance check failed: ${err instanceof Error ? err.message : String(err)}`,
     )
   }
 
-  const live =
-    checks.phone_metadata_ok &&
-    (checks.waba_subscribed_to_app ?? false) &&
-    checks.locally_marked_registered
+  const live = checks.instance_connected
 
-  return NextResponse.json({
-    live,
-    checks,
-    errors,
-    last_registration_error: config.last_registration_error ?? null,
-    registered_at: config.registered_at ?? null,
-    subscribed_apps_at: config.subscribed_apps_at ?? null,
-  })
+  return NextResponse.json({ live, checks, errors })
 }

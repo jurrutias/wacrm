@@ -1,47 +1,25 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
-import { decrypt } from '@/lib/whatsapp/encryption'
-import {
-  deleteMessageTemplate,
-  editMessageTemplate,
-} from '@/lib/whatsapp/meta-api'
 import {
   validateTemplatePayload,
   type TemplatePayload,
 } from '@/lib/whatsapp/template-validators'
-import { buildMetaTemplatePayload } from '@/lib/whatsapp/template-components'
 
 /**
- * Per-template lifecycle endpoint.
+ * Per-template lifecycle endpoint for Evolution API.
  *
- * PATCH  — edit an existing Meta-side template (and re-submit). Used
- *          by the "Edit" action on APPROVED rows and the "Resubmit"
- *          action on REJECTED / PAUSED rows. Meta replaces components
- *          wholesale on edit and bumps status back to PENDING.
+ * PATCH  — update a local template. No Meta call is made.
+ *          Status stays APPROVED.
  *
- * DELETE — remove the template on Meta (when meta_template_id is set,
- *          scoped to a single language variant via hsm_id) AND drop
- *          the local row. Local-only rows skip the Meta call.
+ * DELETE — remove the local template row.
  *
- * Initial submission (DRAFT → PENDING) lives at the sibling
- * /submit endpoint — keep this route narrowly about lifecycle of
- * already-submitted templates.
+ * With Evolution API, templates are local-only text blueprints used for
+ * variable substitution in broadcasts. No Meta template ID or approval
+ * process is involved.
  */
 
-const EDITABLE_STATUSES = new Set(['APPROVED', 'REJECTED', 'PAUSED'])
-
-// uuid v4 plus the looser shape Postgres gen_random_uuid emits.
-// We don't need exhaustive RFC parsing — just enough to reject
-// "../etc/passwd"-style payloads before they hit Supabase.
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-function isDryRun(): boolean {
-  return (
-    process.env.WHATSAPP_TEMPLATES_DRY_RUN === 'true' ||
-    process.env.WHATSAPP_TEMPLATES_DRY_RUN === '1'
-  )
-}
 
 export async function PATCH(
   request: Request,
@@ -71,45 +49,15 @@ export async function PATCH(
       return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 })
     }
 
-    // RLS handles ownership, but we need the existing row to read
-    // meta_template_id and status — fetch explicitly.
+    // Verify template exists and belongs to this user
     const { data: existing, error: lookupErr } = await supabase
       .from('message_templates')
-      .select('id, name, status, meta_template_id, language')
+      .select('id')
       .eq('id', id)
       .eq('user_id', user.id)
       .maybeSingle()
     if (lookupErr || !existing) {
       return NextResponse.json({ error: 'Template not found.' }, { status: 404 })
-    }
-
-    if (!existing.meta_template_id) {
-      return NextResponse.json(
-        {
-          error:
-            'This template was never submitted to Meta — use New Template to submit it instead.',
-        },
-        { status: 400 },
-      )
-    }
-
-    if (!EDITABLE_STATUSES.has(existing.status)) {
-      return NextResponse.json(
-        {
-          error: `Templates in status ${existing.status} cannot be edited. Allowed: APPROVED, REJECTED, PAUSED.`,
-        },
-        { status: 400 },
-      )
-    }
-
-    if (payload.category === 'Authentication') {
-      return NextResponse.json(
-        {
-          error:
-            'AUTHENTICATION templates are not editable here — manage them in Meta WhatsApp Manager.',
-        },
-        { status: 400 },
-      )
     }
 
     try {
@@ -121,41 +69,7 @@ export async function PATCH(
       )
     }
 
-    const metaPayload = buildMetaTemplatePayload(payload)
-
-    if (!isDryRun()) {
-      const { data: config, error: configError } = await supabase
-        .from('whatsapp_config')
-        .select('*')
-        .eq('user_id', user.id)
-        .single()
-      if (configError || !config) {
-        return NextResponse.json(
-          { error: 'WhatsApp not configured.' },
-          { status: 400 },
-        )
-      }
-      const accessToken = decrypt(config.access_token)
-      try {
-        await editMessageTemplate({
-          metaTemplateId: existing.meta_template_id,
-          accessToken,
-          components: metaPayload.components,
-        })
-      } catch (e) {
-        const message = e instanceof Error ? e.message : 'Meta edit failed.'
-        await supabase
-          .from('message_templates')
-          .update({
-            submission_error: message,
-            last_submitted_at: new Date().toISOString(),
-          })
-          .eq('id', id)
-        return NextResponse.json({ error: message }, { status: 502 })
-      }
-    }
-
-    // Meta accepted the edit — status flips back to PENDING for review.
+    // Update locally — keep status as APPROVED
     const { data: row, error: updErr } = await supabase
       .from('message_templates')
       .update({
@@ -168,10 +82,9 @@ export async function PATCH(
         footer_text: payload.footer_text ?? null,
         buttons: payload.buttons ?? null,
         sample_values: payload.sample_values ?? null,
-        status: 'PENDING',
         submission_error: null,
-        rejection_reason: null,
         last_submitted_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
       })
       .eq('id', id)
       .select()
@@ -179,24 +92,18 @@ export async function PATCH(
 
     if (updErr) {
       return NextResponse.json(
-        {
-          error: `Edited on Meta but failed to save locally: ${updErr.message}. Run "Sync from Meta" to recover.`,
-        },
+        { error: `Failed to update template: ${updErr.message}` },
         { status: 500 },
       )
     }
 
-    return NextResponse.json({
-      success: true,
-      template: row,
-      dry_run: isDryRun(),
-    })
+    return NextResponse.json({ success: true, template: row })
   } catch (error) {
-    console.error('Error editing template:', error)
+    console.error('[templates/[id] PATCH] Error:', error)
     return NextResponse.json(
       {
         error:
-          error instanceof Error ? error.message : 'Failed to edit template.',
+          error instanceof Error ? error.message : 'Failed to update template.',
       },
       { status: 500 },
     )
@@ -226,38 +133,12 @@ export async function DELETE(
 
     const { data: existing, error: lookupErr } = await supabase
       .from('message_templates')
-      .select('id, name, meta_template_id')
+      .select('id')
       .eq('id', id)
       .eq('user_id', user.id)
       .maybeSingle()
     if (lookupErr || !existing) {
       return NextResponse.json({ error: 'Template not found.' }, { status: 404 })
-    }
-
-    if (existing.meta_template_id && !isDryRun()) {
-      const { data: config, error: configError } = await supabase
-        .from('whatsapp_config')
-        .select('*')
-        .eq('user_id', user.id)
-        .single()
-      if (configError || !config || !config.waba_id) {
-        return NextResponse.json(
-          { error: 'WhatsApp not configured — cannot delete on Meta.' },
-          { status: 400 },
-        )
-      }
-      const accessToken = decrypt(config.access_token)
-      try {
-        await deleteMessageTemplate({
-          wabaId: config.waba_id,
-          accessToken,
-          name: existing.name,
-          metaTemplateId: existing.meta_template_id,
-        })
-      } catch (e) {
-        const message = e instanceof Error ? e.message : 'Meta delete failed.'
-        return NextResponse.json({ error: message }, { status: 502 })
-      }
     }
 
     const { error: delErr } = await supabase
@@ -266,16 +147,14 @@ export async function DELETE(
       .eq('id', id)
     if (delErr) {
       return NextResponse.json(
-        {
-          error: `Deleted on Meta but failed to delete locally: ${delErr.message}.`,
-        },
+        { error: `Failed to delete template: ${delErr.message}` },
         { status: 500 },
       )
     }
 
-    return NextResponse.json({ success: true, dry_run: isDryRun() })
+    return NextResponse.json({ success: true })
   } catch (error) {
-    console.error('Error deleting template:', error)
+    console.error('[templates/[id] DELETE] Error:', error)
     return NextResponse.json(
       {
         error:

@@ -1,17 +1,10 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { createClient as createAdminClient } from '@supabase/supabase-js'
-import {
-  registerPhoneNumber,
-  subscribeWabaToApp,
-  verifyPhoneNumber,
-} from '@/lib/whatsapp/meta-api'
+import { getInstanceState, configureWebhook } from '@/lib/whatsapp/evolution-api'
 import { encrypt, decrypt } from '@/lib/whatsapp/encryption'
 
-// Lazy-initialised service-role client. We need it to detect a
-// phone_number_id already claimed by a *different* user — under RLS,
-// the user's own session can't see other users' rows, so the conflict
-// would be invisible without the service role.
+// Lazy-initialised service-role client for cross-tenant checks
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let _adminClient: any = null
 function supabaseAdmin() {
@@ -27,15 +20,13 @@ function supabaseAdmin() {
 /**
  * GET /api/whatsapp/config
  *
- * Used by the "Test API Connection" button and by the page to check
- * whether the saved config is healthy. Returns 200 in all non-auth cases
- * so the UI can render an appropriate message rather than show a 500.
+ * Checks the current connection state of the saved Evolution API instance.
  *
  * Response shape:
- *   { connected: true,  phone_info: {...} }
- *   { connected: false, reason: 'no_config',        message: '...' }
- *   { connected: false, reason: 'token_corrupted',  message: '...', needs_reset: true }
- *   { connected: false, reason: 'meta_api_error',   message: '...' }
+ *   { connected: true,  instance_info: { state, instanceName } }
+ *   { connected: false, reason: 'no_config',       message: '...' }
+ *   { connected: false, reason: 'token_corrupted', message: '...', needs_reset: true }
+ *   { connected: false, reason: 'api_error',       message: '...' }
  */
 export async function GET() {
   try {
@@ -52,12 +43,12 @@ export async function GET() {
 
     const { data: config, error: configError } = await supabase
       .from('whatsapp_config')
-      .select('phone_number_id, access_token, status')
+      .select('instance_name, api_url, access_token, status')
       .eq('user_id', user.id)
       .maybeSingle()
 
     if (configError) {
-      console.error('Error fetching whatsapp_config:', configError)
+      console.error('[whatsapp/config GET] Error fetching config:', configError)
       return NextResponse.json(
         { connected: false, reason: 'db_error', message: 'Failed to fetch configuration' },
         { status: 200 }
@@ -75,11 +66,9 @@ export async function GET() {
       )
     }
 
-    // Try to decrypt the stored token with the current ENCRYPTION_KEY.
-    // If this fails, the key changed (or was never consistent across envs).
-    let accessToken: string
+    let apiKey: string
     try {
-      accessToken = decrypt(config.access_token)
+      apiKey = decrypt(config.access_token)
     } catch (err) {
       console.error('[whatsapp/config GET] Token decryption failed:', err)
       return NextResponse.json(
@@ -88,33 +77,34 @@ export async function GET() {
           reason: 'token_corrupted',
           needs_reset: true,
           message:
-            'The stored access token cannot be decrypted with the current ENCRYPTION_KEY. This usually means the key changed, or it differs between environments (local vs Hostinger vs Vercel). Click "Reset Configuration" below, then re-save.',
+            'The stored API key cannot be decrypted with the current ENCRYPTION_KEY. This usually means the key changed or differs between environments. Click "Reset Configuration" below, then re-save.',
         },
         { status: 200 }
       )
     }
 
-    // Validate credentials against Meta
     try {
-      const phoneInfo = await verifyPhoneNumber({
-        phoneNumberId: config.phone_number_id,
-        accessToken,
+      const instanceInfo = await getInstanceState({
+        apiUrl: config.api_url,
+        apiKey,
+        instanceName: config.instance_name,
       })
-      return NextResponse.json({ connected: true, phone_info: phoneInfo })
+      const connected = instanceInfo.state === 'open'
+      return NextResponse.json({ connected, instance_info: instanceInfo })
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown Meta API error'
-      console.error('[whatsapp/config GET] Meta API verification failed:', message)
+      const message = err instanceof Error ? err.message : 'Unknown Evolution API error'
+      console.error('[whatsapp/config GET] Evolution API check failed:', message)
       return NextResponse.json(
         {
           connected: false,
-          reason: 'meta_api_error',
-          message: `Meta API rejected the credentials: ${message}`,
+          reason: 'api_error',
+          message: `Evolution API error: ${message}`,
         },
         { status: 200 }
       )
     }
   } catch (error) {
-    console.error('Error in WhatsApp config GET:', error)
+    console.error('[whatsapp/config GET] Unexpected error:', error)
     return NextResponse.json(
       { connected: false, reason: 'unknown', message: 'Internal server error' },
       { status: 500 }
@@ -125,8 +115,10 @@ export async function GET() {
 /**
  * POST /api/whatsapp/config
  *
- * Saves or updates the WhatsApp config for the authenticated user.
- * Verifies credentials with Meta first, then encrypts and stores.
+ * Saves or updates the Evolution API config for the authenticated user.
+ * Verifies the instance state and configures the webhook automatically.
+ *
+ * Body: { instance_name: string, api_url: string, api_key: string }
  */
 export async function POST(request: Request) {
   try {
@@ -142,38 +134,28 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json()
-    const { phone_number_id, waba_id, access_token, verify_token, pin } = body
+    const { instance_name, api_url, api_key } = body
 
-    if (!access_token || !phone_number_id) {
+    if (!instance_name || !api_url || !api_key) {
       return NextResponse.json(
-        { error: 'access_token and phone_number_id are required' },
+        { error: 'instance_name, api_url, and api_key are required' },
         { status: 400 }
       )
     }
 
-    if (pin !== undefined && pin !== null && pin !== '') {
-      if (typeof pin !== 'string' || !/^\d{6}$/.test(pin)) {
-        return NextResponse.json(
-          { error: 'PIN must be exactly 6 digits.' },
-          { status: 400 }
-        )
-      }
-    }
+    // Normalise api_url — strip trailing slash
+    const normalizedApiUrl = (api_url as string).replace(/\/+$/, '')
 
-    // Reject if another user has already claimed this phone_number_id.
-    // wacrm is single-tenant-per-WhatsApp-number — letting two users
-    // bind the same number causes the webhook's `.single()` lookup to
-    // throw PGRST116 ("multiple rows"), silently dropping every
-    // inbound message. See issue #136.
+    // Reject if another user has already claimed this instance_name
     const { data: claimed, error: claimedError } = await supabaseAdmin()
       .from('whatsapp_config')
       .select('user_id')
-      .eq('phone_number_id', phone_number_id)
+      .eq('instance_name', instance_name)
       .neq('user_id', user.id)
       .maybeSingle()
 
     if (claimedError) {
-      console.error('Error checking phone_number_id ownership:', claimedError)
+      console.error('[whatsapp/config POST] Error checking instance_name ownership:', claimedError)
       return NextResponse.json(
         { error: 'Failed to validate configuration' },
         { status: 500 }
@@ -184,133 +166,89 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           error:
-            'This WhatsApp phone number is already linked to another account on this instance. Each phone number can only be connected to one wacrm user.',
+            'This Evolution API instance is already linked to another account. Each instance can only be connected to one wacrm user.',
         },
         { status: 409 }
       )
     }
 
-    // Verify credentials with Meta BEFORE saving
-    let phoneInfo
+    // Verify the instance is reachable and connected
+    let instanceInfo
     try {
-      phoneInfo = await verifyPhoneNumber({
-        phoneNumberId: phone_number_id,
-        accessToken: access_token,
+      instanceInfo = await getInstanceState({
+        apiUrl: normalizedApiUrl,
+        apiKey: api_key,
+        instanceName: instance_name,
       })
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown Meta API error'
-      console.error('Meta API verification failed during save:', message)
+      const message = err instanceof Error ? err.message : 'Unknown Evolution API error'
+      console.error('[whatsapp/config POST] Evolution API verification failed:', message)
       return NextResponse.json(
-        { error: `Meta API error: ${message}` },
+        { error: `Evolution API error: ${message}` },
         { status: 400 }
       )
     }
 
-    // Encrypt sensitive tokens before storing
-    let encryptedAccessToken: string
-    let encryptedVerifyToken: string | null
+    // Configure webhook automatically
+    let webhookConfigured = false
     try {
-      encryptedAccessToken = encrypt(access_token)
-      encryptedVerifyToken = verify_token ? encrypt(verify_token) : null
+      const webhookUrl =
+        process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_SITE_URL
+          ? `${(process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_SITE_URL)?.replace(/\/+$/, '')}/api/whatsapp/webhook`
+          : null
+
+      if (webhookUrl) {
+        await configureWebhook({
+          apiUrl: normalizedApiUrl,
+          apiKey: api_key,
+          instanceName: instance_name,
+          webhookUrl,
+        })
+        webhookConfigured = true
+      } else {
+        console.warn(
+          '[whatsapp/config POST] NEXTAUTH_URL / NEXT_PUBLIC_SITE_URL not set; skipping webhook auto-configure',
+        )
+      }
+    } catch (err) {
+      // Non-fatal — log and continue. The user can configure the webhook
+      // manually in the Evolution API dashboard.
+      console.warn(
+        '[whatsapp/config POST] Webhook auto-configure failed (non-fatal):',
+        err instanceof Error ? err.message : err,
+      )
+    }
+
+    // Encrypt the API key before storing
+    let encryptedApiKey: string
+    try {
+      encryptedApiKey = encrypt(api_key)
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown encryption error'
-      console.error('Encryption failed:', message)
+      console.error('[whatsapp/config POST] Encryption failed:', message)
       return NextResponse.json(
         {
           error:
-            'Failed to encrypt token. Check that ENCRYPTION_KEY is a valid 64-character hex string in your environment variables.',
+            'Failed to encrypt API key. Check that ENCRYPTION_KEY is a valid 64-character hex string in your environment variables.',
         },
         { status: 500 }
       )
     }
 
-    // Look up any pre-existing row so we know whether this number is
-    // already registered with Meta — if so we can skip /register when
-    // the user didn't provide a PIN this time around.
+    const isConnected = instanceInfo.state === 'open'
+
     const { data: existing } = await supabase
       .from('whatsapp_config')
-      .select('id, registered_at, phone_number_id')
+      .select('id')
       .eq('user_id', user.id)
       .maybeSingle()
 
-    const sameNumber =
-      existing?.phone_number_id === phone_number_id &&
-      existing?.registered_at != null
-
-    // Step 1: register the phone number for inbound webhooks.
-    //
-    // Required on first save AND whenever the user supplies a fresh
-    // PIN (e.g. they rotated the 2FA PIN in Meta Manager). Skipped
-    // when the same number is already registered and no PIN was
-    // supplied — re-registering an already-active number with a
-    // stale PIN would actually fail and undo the active subscription.
-    let registeredAt: string | null = existing?.registered_at ?? null
-    let registrationError: string | null = null
-
-    const needsRegistration = !sameNumber || (typeof pin === 'string' && pin.length > 0)
-    if (needsRegistration) {
-      if (!pin) {
-        return NextResponse.json(
-          {
-            error:
-              'Two-step verification PIN is required to subscribe this number to wacrm. ' +
-              'Set a 6-digit PIN in Meta WhatsApp Manager → Phone Numbers → Two-step verification, then paste it below.',
-          },
-          { status: 400 }
-        )
-      }
-      try {
-        await registerPhoneNumber({
-          phoneNumberId: phone_number_id,
-          accessToken: access_token,
-          pin,
-        })
-        registeredAt = new Date().toISOString()
-      } catch (err) {
-        registrationError =
-          err instanceof Error ? err.message : 'Unknown Meta API error'
-        console.error('Phone number /register failed:', registrationError)
-        // We deliberately fall through and still save the row so the
-        // user can retry without re-entering everything. The UI
-        // surfaces `last_registration_error` so they see WHY it's
-        // not actually live yet.
-      }
-    }
-
-    // Step 2: subscribe the WABA to this app. Idempotent on Meta's
-    // side, so we call on every save and persist the timestamp.
-    // Skipped only when there's no waba_id (legacy rows from before
-    // we required it).
-    let subscribedAppsAt: string | null = null
-    if (waba_id) {
-      try {
-        await subscribeWabaToApp({
-          wabaId: waba_id,
-          accessToken: access_token,
-        })
-        subscribedAppsAt = new Date().toISOString()
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        console.warn('WABA subscribed_apps failed (non-fatal):', message)
-        // Subscription failures are rare once the App has the right
-        // permissions; we don't block save on them — the diagnostic
-        // endpoint surfaces this state too.
-      }
-    }
-
-    // Persist everything in one shot. If /register failed we still
-    // store the credentials and the error so the UI can guide the
-    // user through a retry.
     const baseRow = {
-      phone_number_id,
-      waba_id: waba_id || null,
-      access_token: encryptedAccessToken,
-      verify_token: encryptedVerifyToken,
-      status: registrationError ? 'disconnected' : 'connected',
-      connected_at: registrationError ? null : new Date().toISOString(),
-      registered_at: registrationError ? null : registeredAt,
-      subscribed_apps_at: subscribedAppsAt ?? null,
-      last_registration_error: registrationError,
+      instance_name,
+      api_url: normalizedApiUrl,
+      access_token: encryptedApiKey,
+      status: isConnected ? 'connected' : 'disconnected',
+      connected_at: isConnected ? new Date().toISOString() : null,
       updated_at: new Date().toISOString(),
     }
 
@@ -321,7 +259,7 @@ export async function POST(request: Request) {
         .eq('user_id', user.id)
 
       if (updateError) {
-        console.error('Error updating whatsapp_config:', updateError)
+        console.error('[whatsapp/config POST] Error updating config:', updateError)
         return NextResponse.json(
           { error: 'Failed to update configuration' },
           { status: 500 }
@@ -333,7 +271,7 @@ export async function POST(request: Request) {
         .insert({ user_id: user.id, ...baseRow })
 
       if (insertError) {
-        console.error('Error inserting whatsapp_config:', insertError)
+        console.error('[whatsapp/config POST] Error inserting config:', insertError)
         return NextResponse.json(
           { error: 'Failed to save configuration' },
           { status: 500 }
@@ -341,27 +279,15 @@ export async function POST(request: Request) {
       }
     }
 
-    if (registrationError) {
-      // Save succeeded but the number isn't actually live. Return
-      // 200 with a structured error so the UI can show the specific
-      // remediation step instead of a generic toast.
-      return NextResponse.json({
-        success: false,
-        saved: true,
-        registered: false,
-        registration_error: registrationError,
-        phone_info: phoneInfo,
-      })
-    }
-
     return NextResponse.json({
       success: true,
       saved: true,
-      registered: true,
-      phone_info: phoneInfo,
+      connected: isConnected,
+      instance_info: instanceInfo,
+      webhook_configured: webhookConfigured,
     })
   } catch (error) {
-    console.error('Error in WhatsApp config POST:', error)
+    console.error('[whatsapp/config POST] Unexpected error:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }
@@ -370,8 +296,6 @@ export async function POST(request: Request) {
  * DELETE /api/whatsapp/config
  *
  * Removes the authenticated user's WhatsApp configuration row.
- * Used by the "Reset Configuration" button to recover from a corrupted
- * encrypted token (mismatched ENCRYPTION_KEY across environments).
  */
 export async function DELETE() {
   try {
@@ -392,7 +316,7 @@ export async function DELETE() {
       .eq('user_id', user.id)
 
     if (deleteError) {
-      console.error('Error deleting whatsapp_config:', deleteError)
+      console.error('[whatsapp/config DELETE] Error deleting config:', deleteError)
       return NextResponse.json(
         { error: 'Failed to delete configuration' },
         { status: 500 }
@@ -401,7 +325,7 @@ export async function DELETE() {
 
     return NextResponse.json({ success: true })
   } catch (error) {
-    console.error('Error in WhatsApp config DELETE:', error)
+    console.error('[whatsapp/config DELETE] Unexpected error:', error)
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
   }
 }

@@ -29,10 +29,9 @@ import {
 } from '@/components/ui/accordion';
 import type { WhatsAppConfig as WhatsAppConfigType } from '@/types';
 
-const MASKED_TOKEN = '••••••••••••••••';
+const MASKED_KEY = '••••••••••••••••';
 
 type ConnectionStatus = 'connected' | 'disconnected' | 'unknown';
-type ResetReason = 'token_corrupted' | 'meta_api_error' | null;
 
 export function WhatsAppConfig() {
   const supabase = createClient();
@@ -42,37 +41,24 @@ export function WhatsAppConfig() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [resetting, setResetting] = useState(false);
-  const [showToken, setShowToken] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
   const [config, setConfig] = useState<WhatsAppConfigType | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('unknown');
-  const [resetReason, setResetReason] = useState<ResetReason>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
+  const [needsReset, setNeedsReset] = useState(false);
 
-  const [phoneNumberId, setPhoneNumberId] = useState('');
-  const [wabaId, setWabaId] = useState('');
-  const [accessToken, setAccessToken] = useState('');
-  const [verifyToken, setVerifyToken] = useState('');
-  const [pin, setPin] = useState('');
-  const [tokenEdited, setTokenEdited] = useState(false);
+  const [instanceName, setInstanceName] = useState('');
+  const [apiUrl, setApiUrl] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [apiKeyEdited, setApiKeyEdited] = useState(false);
 
-  // True once /register has succeeded on Meta's side (timestamp set
-  // in the row). When false, the saved config is metadata-only and
-  // Meta will silently drop every inbound event — that's the
-  // multi-number bug that prompted this work.
-  const isRegistered = Boolean(config?.registered_at);
-  const lastRegistrationError = config?.last_registration_error ?? null;
-
-  const [verifyingRegistration, setVerifyingRegistration] = useState(false);
-  type RegistrationProbe = {
+  type ConnectionProbe = {
     live: boolean;
     checks: Record<string, boolean | null>;
     errors?: string[];
-    last_registration_error?: string | null;
-    registered_at?: string | null;
-    subscribed_apps_at?: string | null;
   };
-  const [registrationProbe, setRegistrationProbe] =
-    useState<RegistrationProbe | null>(null);
+  const [connectionProbe, setConnectionProbe] = useState<ConnectionProbe | null>(null);
+  const [verifyingConnection, setVerifyingConnection] = useState(false);
 
   const webhookUrl =
     typeof window !== 'undefined'
@@ -82,7 +68,6 @@ export function WhatsAppConfig() {
   const fetchConfig = useCallback(async (userId: string) => {
     setLoading(true);
     try {
-      // Load form values from Supabase (shows what's in DB)
       const { data, error } = await supabase
         .from('whatsapp_config')
         .select('*')
@@ -95,25 +80,20 @@ export function WhatsAppConfig() {
 
       if (data) {
         setConfig(data);
-        setPhoneNumberId(data.phone_number_id || '');
-        setWabaId(data.waba_id || '');
-        setAccessToken(MASKED_TOKEN);
-        setVerifyToken('');
-        setPin('');
-        setTokenEdited(false);
+        setInstanceName(data.instance_name || '');
+        setApiUrl(data.api_url || '');
+        setApiKey(MASKED_KEY);
+        setApiKeyEdited(false);
       } else {
         setConfig(null);
-        setPhoneNumberId('');
-        setWabaId('');
-        setAccessToken('');
-        setVerifyToken('');
-        setPin('');
-        setTokenEdited(false);
+        setInstanceName('');
+        setApiUrl('');
+        setApiKey('');
+        setApiKeyEdited(false);
       }
-      // Clear any stale probe result when reloading the row.
-      setRegistrationProbe(null);
+      setConnectionProbe(null);
 
-      // Then verify health via the API (decrypts token + pings Meta)
+      // Check connection health via API
       if (data) {
         try {
           const res = await fetch('/api/whatsapp/config', { method: 'GET' });
@@ -121,11 +101,11 @@ export function WhatsAppConfig() {
 
           if (payload.connected) {
             setConnectionStatus('connected');
-            setResetReason(null);
+            setNeedsReset(false);
             setStatusMessage('');
           } else {
             setConnectionStatus('disconnected');
-            setResetReason(payload.needs_reset ? 'token_corrupted' : payload.reason === 'meta_api_error' ? 'meta_api_error' : null);
+            setNeedsReset(payload.needs_reset ?? false);
             setStatusMessage(payload.message || '');
           }
         } catch (err) {
@@ -134,7 +114,7 @@ export function WhatsAppConfig() {
         }
       } else {
         setConnectionStatus('disconnected');
-        setResetReason(null);
+        setNeedsReset(false);
         setStatusMessage('');
       }
     } catch (err) {
@@ -155,40 +135,35 @@ export function WhatsAppConfig() {
   }, [authLoading, user, fetchConfig]);
 
   async function handleSave() {
-    if (!phoneNumberId.trim()) {
-      toast.error('Phone Number ID is required');
+    if (!instanceName.trim()) {
+      toast.error('Instance Name is required');
       return;
     }
-    if (!config && (!accessToken.trim() || !tokenEdited)) {
-      toast.error('Access Token is required for initial setup');
+    if (!apiUrl.trim()) {
+      toast.error('Evolution API URL is required');
+      return;
+    }
+    if (!config && (!apiKey.trim() || !apiKeyEdited)) {
+      toast.error('API Key is required for initial setup');
+      return;
+    }
+    if (config && !apiKeyEdited) {
+      toast.error('Please re-enter the API Key to save changes');
       return;
     }
 
     try {
       setSaving(true);
 
-      // Always POST through the API — it verifies with Meta and encrypts
-      // the access_token server-side with ENCRYPTION_KEY. Skipping this
-      // and writing direct to Supabase stores the token in plaintext,
-      // which then fails decryption on every subsequent health check.
       const payload: Record<string, unknown> = {
-        phone_number_id: phoneNumberId.trim(),
-        waba_id: wabaId.trim() || null,
-        verify_token: verifyToken.trim() || null,
-        // Optional — only sent when the user filled it in. The server
-        // requires it on first save or when changing numbers; for a
-        // simple token rotation, leaving it blank skips re-register.
-        pin: pin.trim() || null,
+        instance_name: instanceName.trim(),
+        api_url: apiUrl.trim(),
       };
 
-      if (tokenEdited && accessToken !== MASKED_TOKEN && accessToken.trim()) {
-        payload.access_token = accessToken.trim();
-      } else if (config) {
-        // Existing config — reuse stored encrypted token by decrypting on the
-        // server. But our POST handler requires an access_token to verify
-        // with Meta. If the user didn't change the token, we need to signal
-        // that. Simplest: require token re-entry if they're updating.
-        toast.error('Please re-enter the Access Token to save changes');
+      if (apiKeyEdited && apiKey !== MASKED_KEY && apiKey.trim()) {
+        payload.api_key = apiKey.trim();
+      } else if (!config) {
+        toast.error('API Key is required');
         setSaving(false);
         return;
       }
@@ -207,27 +182,17 @@ export function WhatsAppConfig() {
         return;
       }
 
-      // The route now returns a structured outcome:
-      //   * registered=true   → number is live, events will flow
-      //   * registered=false  → credentials saved but /register
-      //                         failed; UI shows the specific error
-      //                         and a retry path. registration_error
-      //                         is human-readable from Meta.
-      if (data.registered === false && data.registration_error) {
-        toast.error(
-          `Saved, but Meta couldn't register the number: ${data.registration_error}`,
-          { duration: 12000 },
+      if (data.connected) {
+        toast.success(
+          data.webhook_configured
+            ? 'Evolution API connected. Webhook configured automatically.'
+            : 'Evolution API connected. Configure the webhook URL manually in the Evolution dashboard.',
         );
       } else {
-        toast.success(
-          data.phone_info?.verified_name
-            ? `Live — ${data.phone_info.verified_name} can now receive events.`
-            : 'WhatsApp connected. Events will start flowing within a minute.',
+        toast.warning(
+          `Saved, but instance state is "${data.instance_info?.state ?? 'unknown'}". Connect via QR code in the Evolution API dashboard.`,
+          { duration: 8000 },
         );
-        // Clear the PIN so subsequent saves don't accidentally
-        // re-register (which would void the active subscription if
-        // the PIN became stale).
-        setPin('');
       }
 
       if (user) await fetchConfig(user.id);
@@ -247,18 +212,16 @@ export function WhatsAppConfig() {
 
       if (payload.connected) {
         setConnectionStatus('connected');
-        setResetReason(null);
+        setNeedsReset(false);
         setStatusMessage('');
         toast.success(
-          payload.phone_info?.verified_name
-            ? `Connected to ${payload.phone_info.verified_name}`
-            : 'API connection successful'
+          `Instance "${payload.instance_info?.instanceName ?? instanceName}" is connected (state: open)`,
         );
       } else {
         setConnectionStatus('disconnected');
-        setResetReason(payload.needs_reset ? 'token_corrupted' : payload.reason === 'meta_api_error' ? 'meta_api_error' : null);
+        setNeedsReset(payload.needs_reset ?? false);
         setStatusMessage(payload.message || '');
-        toast.error(payload.message || 'API connection failed');
+        toast.error(payload.message || 'Instance not connected');
       }
     } catch (err) {
       console.error('Test connection error:', err);
@@ -269,29 +232,29 @@ export function WhatsAppConfig() {
     }
   }
 
-  async function handleVerifyRegistration() {
-    setVerifyingRegistration(true);
-    setRegistrationProbe(null);
+  async function handleVerifyConnection() {
+    setVerifyingConnection(true);
+    setConnectionProbe(null);
     try {
       const res = await fetch('/api/whatsapp/config/verify-registration', {
         method: 'GET',
       });
-      const data = (await res.json()) as RegistrationProbe;
-      setRegistrationProbe(data);
+      const data = (await res.json()) as ConnectionProbe;
+      setConnectionProbe(data);
       if (data.live) {
-        toast.success('Number is fully wired — Meta is delivering events.');
+        toast.success('Instance is connected and ready to receive messages.');
       } else {
         toast.error(
-          'Number is not fully registered. See the checks below for which step failed.',
+          'Instance is not fully connected. See the diagnostic below.',
           { duration: 8000 },
         );
       }
       if (user) await fetchConfig(user.id);
     } catch (err) {
-      console.error('verify-registration failed:', err);
+      console.error('verify-connection failed:', err);
       toast.error('Could not reach the verification endpoint.');
     } finally {
-      setVerifyingRegistration(false);
+      setVerifyingConnection(false);
     }
   }
 
@@ -299,7 +262,6 @@ export function WhatsAppConfig() {
     if (!confirm('This will delete the current WhatsApp config so you can re-enter it. Continue?')) {
       return;
     }
-
     try {
       setResetting(true);
       const res = await fetch('/api/whatsapp/config', { method: 'DELETE' });
@@ -312,13 +274,12 @@ export function WhatsAppConfig() {
 
       toast.success('Configuration cleared. You can now re-enter your credentials.');
       setConfig(null);
-      setPhoneNumberId('');
-      setWabaId('');
-      setAccessToken('');
-      setVerifyToken('');
-      setTokenEdited(false);
+      setInstanceName('');
+      setApiUrl('');
+      setApiKey('');
+      setApiKeyEdited(false);
       setConnectionStatus('disconnected');
-      setResetReason(null);
+      setNeedsReset(false);
       setStatusMessage('');
     } catch (err) {
       console.error('Reset error:', err);
@@ -341,20 +302,18 @@ export function WhatsAppConfig() {
     );
   }
 
-  const showResetBanner = resetReason === 'token_corrupted';
-
   return (
     <div className="grid gap-6 lg:grid-cols-[1fr_380px] mt-4">
       {/* Main config form */}
       <div className="space-y-6">
         {/* Corrupted-token reset banner */}
-        {showResetBanner && (
+        {needsReset && (
           <Alert className="bg-amber-950/40 border-amber-600/40">
             <div className="flex items-start gap-3">
               <AlertTriangle className="size-5 text-amber-400 mt-0.5 shrink-0" />
               <div className="flex-1">
                 <AlertTitle className="text-amber-200 mb-1">
-                  Stored token can&apos;t be decrypted
+                  Stored API key can&apos;t be decrypted
                 </AlertTitle>
                 <AlertDescription className="text-amber-100/80 text-sm">
                   {statusMessage}
@@ -391,101 +350,75 @@ export function WhatsAppConfig() {
               <XCircle className="size-4 text-red-500" />
             )}
             <AlertTitle className="text-white mb-0">
-              {connectionStatus === 'connected' ? 'Credentials valid' : 'Not Connected'}
+              {connectionStatus === 'connected' ? 'Instance Connected' : 'Not Connected'}
             </AlertTitle>
           </div>
           <AlertDescription className="text-slate-400">
             {connectionStatus === 'connected'
-              ? 'Your access token authenticates with Meta. See Registration status below for whether webhooks are actually wired.'
+              ? 'Your Evolution API instance is open and ready to send and receive messages.'
               : statusMessage ||
-                'Configure your Meta API credentials below to connect your WhatsApp Business account.'}
+                'Configure your Evolution API credentials below to connect your WhatsApp instance.'}
           </AlertDescription>
         </Alert>
 
-        {/* Registration Status — the "is it actually live?" check.
-            Credentials being valid is necessary but not sufficient;
-            without a successful /register call the number won't
-            receive inbound events. Surface this dimension separately
-            so users don't trust a misleading green banner. */}
+        {/* Instance diagnostics */}
         {config && (
           <Alert
             className={
-              isRegistered
+              connectionStatus === 'connected'
                 ? 'bg-emerald-950/30 border-emerald-700/50'
                 : 'bg-amber-950/30 border-amber-700/50'
             }
           >
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2">
-                {isRegistered ? (
+                {connectionStatus === 'connected' ? (
                   <CheckCircle2 className="size-4 text-emerald-400" />
                 ) : (
                   <AlertTriangle className="size-4 text-amber-400" />
                 )}
                 <AlertTitle
                   className={
-                    'mb-0 ' + (isRegistered ? 'text-emerald-200' : 'text-amber-200')
+                    'mb-0 ' +
+                    (connectionStatus === 'connected' ? 'text-emerald-200' : 'text-amber-200')
                   }
                 >
-                  {isRegistered
-                    ? 'Registered — Meta will deliver events to wacrm'
-                    : 'Not registered — Meta will not deliver events'}
+                  {connectionStatus === 'connected'
+                    ? 'WhatsApp Web session is open'
+                    : 'WhatsApp Web session is not open'}
                 </AlertTitle>
               </div>
               <Button
                 variant="outline"
                 size="sm"
-                onClick={handleVerifyRegistration}
-                disabled={verifyingRegistration}
+                onClick={handleVerifyConnection}
+                disabled={verifyingConnection}
                 className="border-slate-700 bg-transparent text-slate-200 hover:bg-slate-800 h-7"
               >
-                {verifyingRegistration ? (
+                {verifyingConnection ? (
                   <Loader2 className="size-3.5 animate-spin" />
                 ) : (
                   <Zap className="size-3.5" />
                 )}
-                Verify with Meta
+                Verify Connection
               </Button>
             </div>
             <AlertDescription className="text-slate-400 mt-2 text-xs leading-relaxed">
-              {isRegistered ? (
-                <>
-                  Subscribed since{' '}
-                  {config.registered_at
-                    ? new Date(config.registered_at).toLocaleString()
-                    : 'unknown'}
-                  . Click <strong>Verify with Meta</strong> if events
-                  stop arriving.
-                </>
-              ) : lastRegistrationError ? (
-                <>
-                  Last attempt failed with:{' '}
-                  <span className="text-red-300">
-                    &quot;{lastRegistrationError}&quot;
-                  </span>
-                  . Enter (or correct) the 2-step PIN below and click
-                  Save Configuration to retry.
-                </>
-              ) : (
-                <>
-                  This number was saved before registration tracking
-                  existed, or registration was skipped. Enter the
-                  2-step PIN below and click Save Configuration to
-                  subscribe it.
-                </>
-              )}
+              {connectionStatus === 'connected'
+                ? `Instance "${config.instance_name}" is connected. Scan a new QR code in the Evolution API dashboard if the session drops.`
+                : `Instance "${config.instance_name}" is not connected. Open the Evolution API dashboard and scan the QR code to start the session.`}
             </AlertDescription>
 
-            {registrationProbe && (
+            {connectionProbe && (
               <div className="mt-3 rounded border border-slate-700 bg-slate-900/60 px-3 py-2 space-y-1.5 text-[11px]">
                 <p className="font-medium text-slate-200">
-                  Diagnostic — last run: {' '}
-                  <span className={registrationProbe.live ? 'text-emerald-400' : 'text-amber-400'}>
-                    {registrationProbe.live ? 'live' : 'not live'}
+                  Diagnostic —{' '}
+                  <span className={connectionProbe.live ? 'text-emerald-400' : 'text-amber-400'}>
+                    {connectionProbe.live ? 'live' : 'not live'}
                   </span>
                 </p>
                 <ul className="space-y-0.5 text-slate-400">
-                  {Object.entries(registrationProbe.checks).map(([k, v]) => (
+                  {Object.entries(connectionProbe.checks).map(([k, v]) => (
                     <li key={k} className="flex items-center gap-1.5">
                       {v === true ? (
                         <CheckCircle2 className="size-3 text-emerald-400 shrink-0" />
@@ -498,9 +431,9 @@ export function WhatsAppConfig() {
                     </li>
                   ))}
                 </ul>
-                {(registrationProbe.errors ?? []).length > 0 && (
+                {(connectionProbe.errors ?? []).length > 0 && (
                   <ul className="pt-1 space-y-0.5 text-red-300">
-                    {registrationProbe.errors?.map((e, i) => (
+                    {connectionProbe.errors?.map((e, i) => (
                       <li key={i}>• {e}</li>
                     ))}
                   </ul>
@@ -513,109 +446,70 @@ export function WhatsAppConfig() {
         {/* API Credentials */}
         <Card className="bg-slate-900 border-slate-700 ring-0 ring-transparent">
           <CardHeader>
-            <CardTitle className="text-white">API Credentials</CardTitle>
+            <CardTitle className="text-white">Evolution API Credentials</CardTitle>
             <CardDescription className="text-slate-400">
-              Enter your Meta WhatsApp Business API credentials.
+              Enter your self-hosted Evolution API connection details.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
-              <Label className="text-slate-300">Phone Number ID</Label>
+              <Label className="text-slate-300">Evolution API URL</Label>
               <Input
-                placeholder="e.g. 100234567890123"
-                value={phoneNumberId}
-                onChange={(e) => setPhoneNumberId(e.target.value)}
+                placeholder="e.g. https://evolution.myserver.com"
+                value={apiUrl}
+                onChange={(e) => setApiUrl(e.target.value)}
                 className="bg-slate-800 border-slate-700 text-white placeholder:text-slate-500"
               />
+              <p className="text-xs text-slate-500">
+                The base URL of your self-hosted Evolution API server. No trailing slash.
+              </p>
             </div>
 
             <div className="space-y-2">
-              <Label className="text-slate-300">WhatsApp Business Account ID</Label>
-              <Input
-                placeholder="e.g. 100234567890456"
-                value={wabaId}
-                onChange={(e) => setWabaId(e.target.value)}
-                className="bg-slate-800 border-slate-700 text-white placeholder:text-slate-500"
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label className="text-slate-300">Permanent Access Token</Label>
+              <Label className="text-slate-300">API Key</Label>
               <div className="relative">
                 <Input
-                  type={showToken ? 'text' : 'password'}
-                  placeholder="Enter your access token"
-                  value={accessToken}
+                  type={showApiKey ? 'text' : 'password'}
+                  placeholder="Your Evolution API key"
+                  value={apiKey}
                   onChange={(e) => {
-                    setAccessToken(e.target.value);
-                    setTokenEdited(true);
+                    setApiKey(e.target.value);
+                    setApiKeyEdited(true);
                   }}
                   onFocus={() => {
-                    if (accessToken === MASKED_TOKEN) {
-                      setAccessToken('');
-                      setTokenEdited(true);
+                    if (apiKey === MASKED_KEY) {
+                      setApiKey('');
+                      setApiKeyEdited(true);
                     }
                   }}
                   className="bg-slate-800 border-slate-700 text-white placeholder:text-slate-500 pr-10"
                 />
                 <button
                   type="button"
-                  onClick={() => setShowToken(!showToken)}
+                  onClick={() => setShowApiKey(!showApiKey)}
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white transition-colors"
                 >
-                  {showToken ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                  {showApiKey ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                 </button>
               </div>
-              {config && !tokenEdited && (
+              {config && !apiKeyEdited && (
                 <p className="text-xs text-slate-500">
-                  Token is hidden for security. Re-enter it to update configuration.
+                  API key is hidden for security. Re-enter it to update configuration.
                 </p>
               )}
             </div>
 
             <div className="space-y-2">
-              <Label className="text-slate-300">Webhook Verify Token</Label>
+              <Label className="text-slate-300">Instance Name</Label>
               <Input
-                placeholder="Create a custom verify token"
-                value={verifyToken}
-                onChange={(e) => setVerifyToken(e.target.value)}
+                placeholder="e.g. my-whatsapp"
+                value={instanceName}
+                onChange={(e) => setInstanceName(e.target.value)}
                 className="bg-slate-800 border-slate-700 text-white placeholder:text-slate-500"
               />
               <p className="text-xs text-slate-500">
-                A custom string you create. Must match the token you set in Meta webhook settings.
-              </p>
-            </div>
-
-            <div className="space-y-2">
-              <Label className="text-slate-300">
-                Two-step verification PIN
-                {!isRegistered && (
-                  <span className="ml-1 text-red-400">*</span>
-                )}
-              </Label>
-              <Input
-                type="text"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="6-digit PIN from Meta WhatsApp Manager"
-                value={pin}
-                onChange={(e) =>
-                  setPin(e.target.value.replace(/\D/g, '').slice(0, 6))
-                }
-                className="bg-slate-800 border-slate-700 text-white placeholder:text-slate-500 tracking-widest"
-              />
-              <p className="text-xs text-slate-500 leading-relaxed">
-                Required the first time you connect a number, and any
-                time you swap to a different number. Set it in{' '}
-                <strong className="text-slate-300">
-                  Meta Business Manager → WhatsApp Accounts → Phone
-                  Numbers → Two-step verification
-                </strong>
-                . Without this PIN, Meta saves your credentials but
-                won&apos;t actually route inbound messages to wacrm —
-                the symptom that hits second numbers under a shared
-                WABA. Leave blank to keep an existing registration
-                untouched.
+                The name of your Evolution API instance. Must match exactly what you configured
+                in Evolution API.
               </p>
             </div>
           </CardContent>
@@ -626,7 +520,8 @@ export function WhatsAppConfig() {
           <CardHeader>
             <CardTitle className="text-white">Webhook Configuration</CardTitle>
             <CardDescription className="text-slate-400">
-              Use this URL as your webhook callback in the Meta App Dashboard.
+              wacrm configures this webhook automatically when you save. Use it manually
+              if needed.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -647,6 +542,10 @@ export function WhatsAppConfig() {
                   <Copy className="size-4" />
                 </Button>
               </div>
+              <p className="text-xs text-slate-500">
+                This URL is configured automatically on Evolution API when you save. You can also
+                set it manually in your Evolution API dashboard under Webhook settings.
+              </p>
             </div>
           </CardContent>
         </Card>
@@ -681,7 +580,7 @@ export function WhatsAppConfig() {
             ) : (
               <>
                 <Zap className="size-4" />
-                Test API Connection
+                Test Connection
               </>
             )}
           </Button>
@@ -714,7 +613,7 @@ export function WhatsAppConfig() {
           <CardHeader>
             <CardTitle className="text-white text-base">Setup Instructions</CardTitle>
             <CardDescription className="text-slate-400">
-              Follow these steps to connect your WhatsApp Business API.
+              Follow these steps to connect via Evolution API.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -723,15 +622,14 @@ export function WhatsAppConfig() {
                 <AccordionTrigger className="text-slate-300 hover:text-white hover:no-underline">
                   <span className="flex items-center gap-2">
                     <span className="flex size-5 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">1</span>
-                    Create a Meta App
+                    Deploy Evolution API
                   </span>
                 </AccordionTrigger>
                 <AccordionContent className="text-slate-400">
                   <ol className="list-decimal list-inside space-y-1 text-sm">
-                    <li>Go to <span className="text-primary">developers.facebook.com</span></li>
-                    <li>Click &quot;My Apps&quot; and then &quot;Create App&quot;</li>
-                    <li>Select &quot;Business&quot; as the app type</li>
-                    <li>Fill in app details and create</li>
+                    <li>Clone or deploy Evolution API from GitHub</li>
+                    <li>Start the server (Docker recommended)</li>
+                    <li>Note your server URL and the global API key from your config</li>
                   </ol>
                 </AccordionContent>
               </AccordionItem>
@@ -740,14 +638,14 @@ export function WhatsAppConfig() {
                 <AccordionTrigger className="text-slate-300 hover:text-white hover:no-underline">
                   <span className="flex items-center gap-2">
                     <span className="flex size-5 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">2</span>
-                    Add WhatsApp Product
+                    Create an Instance
                   </span>
                 </AccordionTrigger>
                 <AccordionContent className="text-slate-400">
                   <ol className="list-decimal list-inside space-y-1 text-sm">
-                    <li>In your app dashboard, click &quot;Add Product&quot;</li>
-                    <li>Find &quot;WhatsApp&quot; and click &quot;Set Up&quot;</li>
-                    <li>Follow the setup wizard to link your business</li>
+                    <li>Open the Evolution API dashboard or use the REST API</li>
+                    <li>Create a new instance with a memorable name (e.g. &quot;my-whatsapp&quot;)</li>
+                    <li>Note the instance name exactly as created</li>
                   </ol>
                 </AccordionContent>
               </AccordionItem>
@@ -756,15 +654,14 @@ export function WhatsAppConfig() {
                 <AccordionTrigger className="text-slate-300 hover:text-white hover:no-underline">
                   <span className="flex items-center gap-2">
                     <span className="flex size-5 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">3</span>
-                    Get API Credentials
+                    Connect via QR Code
                   </span>
                 </AccordionTrigger>
                 <AccordionContent className="text-slate-400">
                   <ol className="list-decimal list-inside space-y-1 text-sm">
-                    <li>Go to WhatsApp &gt; API Setup</li>
-                    <li>Copy your <strong className="text-slate-200">Phone Number ID</strong></li>
-                    <li>Copy your <strong className="text-slate-200">WhatsApp Business Account ID</strong></li>
-                    <li>Generate a <strong className="text-slate-200">Permanent Access Token</strong> from Business Settings &gt; System Users</li>
+                    <li>Open the instance in the Evolution API dashboard</li>
+                    <li>Scan the QR code with WhatsApp on your phone</li>
+                    <li>Wait for the instance state to show &quot;open&quot;</li>
                   </ol>
                 </AccordionContent>
               </AccordionItem>
@@ -773,16 +670,15 @@ export function WhatsAppConfig() {
                 <AccordionTrigger className="text-slate-300 hover:text-white hover:no-underline">
                   <span className="flex items-center gap-2">
                     <span className="flex size-5 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">4</span>
-                    Configure Webhooks
+                    Connect to wacrm
                   </span>
                 </AccordionTrigger>
                 <AccordionContent className="text-slate-400">
                   <ol className="list-decimal list-inside space-y-1 text-sm">
-                    <li>Go to WhatsApp &gt; Configuration</li>
-                    <li>Click &quot;Edit&quot; on the Webhook section</li>
-                    <li>Paste the <strong className="text-slate-200">Webhook Callback URL</strong> from above</li>
-                    <li>Enter the same <strong className="text-slate-200">Verify Token</strong> you set here</li>
-                    <li>Subscribe to &quot;messages&quot; webhook field</li>
+                    <li>Enter the <strong className="text-slate-200">API URL</strong>, <strong className="text-slate-200">API Key</strong>, and <strong className="text-slate-200">Instance Name</strong> above</li>
+                    <li>Click <strong className="text-slate-200">Save Configuration</strong></li>
+                    <li>wacrm will configure the webhook automatically</li>
+                    <li>Use <strong className="text-slate-200">Verify Connection</strong> to confirm events are flowing</li>
                   </ol>
                 </AccordionContent>
               </AccordionItem>
@@ -790,13 +686,13 @@ export function WhatsAppConfig() {
 
             <div className="mt-4 pt-4 border-t border-slate-700">
               <a
-                href="https://developers.facebook.com/docs/whatsapp/cloud-api/get-started"
+                href="https://github.com/EvolutionAPI/evolution-api"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1.5 text-sm text-primary hover:text-primary/80 transition-colors"
               >
                 <ExternalLink className="size-3.5" />
-                Meta WhatsApp API Documentation
+                Evolution API on GitHub
               </a>
             </div>
           </CardContent>
